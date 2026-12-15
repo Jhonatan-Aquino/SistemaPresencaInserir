@@ -626,10 +626,15 @@ function validarViabilidade_(dados) {
 // ----------------------------------------------------------------------------
 //  Etapa 2 — COTAS: quantas vezes cada pessoa aparece em cada função
 //
-//  Meta ideal da pessoa  E_p = peso_p × L   (L = vagas totais / soma dos pesos),
-//  limitada a D (uma vez por dia). O custo mede o desvio em relação a essa meta
-//  (proporcional ao peso) + um termo que reparte a cota da pessoa entre as
-//  funções dela + penalidades suaves (piso, teto de folga).
+//  É um problema de fluxo de custo mínimo, resolvido de forma EXATA:
+//        fonte → função (nº de vagas) → pessoa → destino
+//  • custo da pessoa: desvio do total dela em relação à meta ideal
+//    E_p = peso_p × L  (L = vagas totais / soma dos pesos, com teto D);
+//  • custo função→pessoa: reparte a cota da pessoa entre as funções dela e
+//    penaliza passar do teto de folga (mesma função em reuniões próximas).
+//  Todos os custos são convexos, então o algoritmo de caminhos mínimos
+//  sucessivos acha a melhor distribuição possível, inclusive trocas em cadeia
+//  (A cede a B, B cede a C...) que uma busca por trocas simples não enxergava.
 // ----------------------------------------------------------------------------
 function calcularCotas_(dados, opcoes, rng) {
   const { P, R, D, elig, xs, cols, listasPorPapel } = dados;
@@ -665,7 +670,7 @@ function calcularCotas_(dados, opcoes, rng) {
     if (!mudou) { for (let p = 0; p < P; p++) if (!fixo[p]) E[p] = W[p] * L; break; }
   }
 
-  const MU = 0.5, PISO = 40, COOL = 40, ESTOURO = 1000;
+  const MU = 0.5, PISO = 40, COOL = 40;
   // Máximo de vezes que alguém cabe numa função respeitando a folga. Se a função
   // tem pouca gente e o teto é impossível, ele é relaxado só o necessário.
   const capFolga = Math.ceil(D / (opcoes.folgaMesmaFuncao + 1));
@@ -673,121 +678,99 @@ function calcularCotas_(dados, opcoes, rng) {
     return Math.max(capFolga, Math.ceil(vagasPapel[r] / lst.length));
   });
   const usarPiso = opcoes.minAparicoes > 0 && S >= P * opcoes.minAparicoes;
-  const q = new Int16Array(P * R);
-  const T = new Int16Array(P);
 
-  function custoPessoa(p) {
-    const t = T[p];
+  // Custo (convexo) de a pessoa p ter t vagas no total.
+  function custoTotal(p, t) {
     let c = (t - E[p]) * (t - E[p]) / W[p];
-    if (t > D) c += ESTOURO * (t - D) * (t - D);
     if (usarPiso && t < opcoes.minAparicoes) { const f = opcoes.minAparicoes - t; c += PISO * f * f; }
-    for (let r = 0; r < R; r++) {
-      const i = p * R + r;
-      if (!elig[i]) continue;
-      const dv = q[i] - t * sh[i];
-      c += MU * dv * dv / w[i];
-      if (q[i] > capPapel[r]) { const ex = q[i] - capPapel[r]; c += COOL * ex * ex; }
-      if (q[i] > D) c += ESTOURO * (q[i] - D) * (q[i] - D);
-    }
+    return c;
+  }
+  // Custo (convexo) de a pessoa p ter k vagas na função r.
+  function custoFuncao(p, r, k) {
+    const i = p * R + r;
+    const dv = k - E[p] * sh[i];
+    let c = MU * dv * dv / w[i];
+    if (k > capPapel[r]) { const ex = k - capPapel[r]; c += COOL * ex * ex; }
     return c;
   }
 
-  // Distribuição inicial gulosa: funções mais escassas primeiro; cada vaga vai
-  // para quem aumenta menos o custo (desempate aleatório).
-  const ordem = [];
-  for (let r = 0; r < R; r++) ordem.push(r);
-  ordem.sort(function (a, b) {
-    return listasPorPapel[a].length / cols[a] - listasPorPapel[b].length / cols[b];
-  });
-  ordem.forEach(function (r) {
-    const lst = listasPorPapel[r];
-    for (let u = 0; u < vagasPapel[r]; u++) {
-      let melhor = -1, melhorDelta = Infinity;
-      for (let k = 0; k < lst.length; k++) {
-        const p = lst[k];
-        const antes = custoPessoa(p);
-        q[p * R + r]++; T[p]++;
-        const delta = custoPessoa(p) - antes + rng() * 1e-6;
-        q[p * R + r]--; T[p]--;
-        if (delta < melhorDelta) { melhorDelta = delta; melhor = p; }
-      }
-      q[melhor * R + r]++; T[melhor]++;
-    }
-  });
-
-  // Refino por têmpera simulada: move 1 unidade entre pessoas (mesma função) ou
-  // faz uma troca em triângulo que mantém o total de quem faz várias funções.
-  const multi = [];
-  for (let p = 0; p < P; p++) {
-    let n = 0;
-    for (let r = 0; r < R; r++) if (elig[p * R + r]) n++;
-    if (n >= 2) multi.push(p);
+  // ---- monta o grafo: cada unidade de vaga é uma aresta de capacidade 1, com o
+  //      custo MARGINAL dela (crescente), mais um ruído mínimo para variar os empates.
+  const FONTE = 0, DESTINO = R + P + 1, N = R + P + 2;
+  const para = [], capac = [], custo = [], prox = [];
+  const cabeca = new Array(N).fill(-1);
+  function aresta(u, v, c, custoAresta) {
+    para.push(v); capac.push(c); custo.push(custoAresta); prox.push(cabeca[u]); cabeca[u] = para.length - 1;
+    para.push(u); capac.push(0); custo.push(-custoAresta); prox.push(cabeca[v]); cabeca[v] = para.length - 1;
   }
+  const RUIDO = 1e-3;
+  for (let r = 0; r < R; r++) aresta(FONTE, 1 + r, vagasPapel[r], 0);
+  const arestasPR = new Array(P * R);
+  for (let r = 0; r < R; r++) {
+    listasPorPapel[r].forEach(function (p) {
+      const lista = [];
+      for (let k = 1; k <= D; k++) {
+        lista.push(para.length);
+        aresta(1 + r, 1 + R + p, 1, custoFuncao(p, r, k) - custoFuncao(p, r, k - 1) + rng() * RUIDO);
+      }
+      arestasPR[p * R + r] = lista;
+    });
+  }
+  for (let p = 0; p < P; p++) {
+    for (let k = 1; k <= D; k++) {
+      aresta(1 + R + p, DESTINO, 1, custoTotal(p, k) - custoTotal(p, k - 1) + rng() * RUIDO);
+    }
+  }
+
+  // ---- caminhos mínimos sucessivos (SPFA): uma vaga por vez, até preencher todas.
+  const dist = new Float64Array(N);
+  const arcoAnt = new Int32Array(N);
+  const naFila = new Uint8Array(N);
+  for (let fluxo = 0; fluxo < S; fluxo++) {
+    dist.fill(Infinity); arcoAnt.fill(-1); naFila.fill(0);
+    dist[FONTE] = 0;
+    const fila = [FONTE];
+    naFila[FONTE] = 1;
+    for (let qi = 0; qi < fila.length; qi++) {
+      const u = fila[qi];
+      naFila[u] = 0;
+      for (let a = cabeca[u]; a !== -1; a = prox[a]) {
+        if (capac[a] <= 0) continue;
+        const v = para[a];
+        const nd = dist[u] + custo[a];
+        if (nd < dist[v] - 1e-12) {
+          dist[v] = nd; arcoAnt[v] = a;
+          if (!naFila[v]) { naFila[v] = 1; fila.push(v); }
+        }
+      }
+    }
+    if (dist[DESTINO] === Infinity) {
+      throw new Error("Não foi possível distribuir todas as vagas entre as pessoas cadastradas.");
+    }
+    for (let v = DESTINO; v !== FONTE;) {
+      const a = arcoAnt[v];
+      capac[a]--; capac[a ^ 1]++;
+      v = para[a ^ 1];
+    }
+  }
+
+  // ---- lê o resultado: arestas usadas = capacidade que voltou na aresta reversa.
+  const q = new Int16Array(P * R);
+  const T = new Int16Array(P);
   let J = 0;
-  for (let p = 0; p < P; p++) J += custoPessoa(p);
-  let melhorJ = J;
-  const melhorQ = q.slice();
-
-  const iter = Math.min(80000, 6000 + P * R * 400);
-  const T0 = 1.5, Tf = 0.01;
-  for (let i = 0; i < iter; i++) {
-    const temp = T0 * Math.pow(Tf / T0, i / iter);
-    let tipo = rng() < 0.6 ? 1 : 2;
-    if (tipo === 2 && multi.length === 0) tipo = 1;
-
-    if (tipo === 1) {
-      const r = (rng() * R) | 0;
-      const lst = listasPorPapel[r];
-      if (lst.length < 2) continue;
-      const a = lst[(rng() * lst.length) | 0];
-      const b = lst[(rng() * lst.length) | 0];
-      if (a === b || q[a * R + r] <= 0) continue;
-      const antes = custoPessoa(a) + custoPessoa(b);
-      q[a * R + r]--; T[a]--; q[b * R + r]++; T[b]++;
-      const delta = custoPessoa(a) + custoPessoa(b) - antes;
-      if (delta <= 0 || rng() < Math.exp(-delta / temp)) {
-        J += delta;
-        if (J < melhorJ - 1e-9) { melhorJ = J; melhorQ.set(q); }
-      } else {
-        q[a * R + r]++; T[a]++; q[b * R + r]--; T[b]--;
-      }
-    } else {
-      // z entrega 1 vaga de r1 para a e assume 1 vaga de r2 que era de b.
-      const z = multi[(rng() * multi.length) | 0];
-      const rolesZ = [];
-      for (let r = 0; r < R; r++) if (elig[z * R + r]) rolesZ.push(r);
-      const r1 = rolesZ[(rng() * rolesZ.length) | 0];
-      const r2 = rolesZ[(rng() * rolesZ.length) | 0];
-      if (r1 === r2 || q[z * R + r1] <= 0) continue;
-      const l1 = listasPorPapel[r1], l2 = listasPorPapel[r2];
-      const a = l1[(rng() * l1.length) | 0];
-      const b = l2[(rng() * l2.length) | 0];
-      if (a === z || b === z || q[b * R + r2] <= 0) continue;
-      const antes = custoPessoa(z) + custoPessoa(a) + (b !== a ? custoPessoa(b) : 0);
-      q[z * R + r1]--; q[a * R + r1]++; T[a]++;
-      q[z * R + r2]++; q[b * R + r2]--; T[b]--;
-      const depois = custoPessoa(z) + custoPessoa(a) + (b !== a ? custoPessoa(b) : 0);
-      const delta = depois - antes;
-      if (delta <= 0 || rng() < Math.exp(-delta / temp)) {
-        J += delta;
-        if (J < melhorJ - 1e-9) { melhorJ = J; melhorQ.set(q); }
-      } else {
-        q[z * R + r1]++; q[a * R + r1]--; T[a]--;
-        q[z * R + r2]--; q[b * R + r2]++; T[b]++;
-      }
-    }
-  }
-
-  q.set(melhorQ);
   for (let p = 0; p < P; p++) {
-    let t = 0;
-    for (let r = 0; r < R; r++) t += q[p * R + r];
-    T[p] = t;
-    if (t > D) {
-      throw new Error('Não foi possível distribuir as vagas: "' + dados.nomes[p] + '" ficaria com mais vagas do que dias.');
+    for (let r = 0; r < R; r++) {
+      const lista = arestasPR[p * R + r];
+      if (!lista) continue;
+      let k = 0;
+      lista.forEach(function (a) { k += capac[a ^ 1]; });
+      q[p * R + r] = k;
+      T[p] += k;
+      J += custoFuncao(p, r, k);
     }
+    J += custoTotal(p, T[p]);
   }
-  return { q: q, T: T, E: E, W: W, w: w, J: melhorJ };
+  return { q: q, T: T, E: E, W: W, w: w, J: J };
 }
 
 // ----------------------------------------------------------------------------
